@@ -86,6 +86,14 @@ fn main() {
         {
             return;
         }
+        for handle in cx.windows() {
+            if handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                return;
+            }
+        }
         open_main_window(cx, false);
     });
     dock::set_process_name();
@@ -115,7 +123,7 @@ pub fn background() -> bool {
     std::env::var_os("TUSK_BACKGROUND").is_some()
 }
 
-fn open_main_window(cx: &mut App, auto_connect: bool) {
+pub(crate) fn open_main_window(cx: &mut App, auto_connect: bool) {
     let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
     let result = cx.open_window(
         WindowOptions {
@@ -143,6 +151,15 @@ fn open_main_window(cx: &mut App, auto_connect: bool) {
             });
             let view =
                 cx.new(|cx| app::TuskApp::new(form, filter, conn_search, history_search, cx));
+            let active_view = view.clone();
+            let activation = view.update(cx, |_, cx| {
+                cx.observe_window_activation(window, move |_, window, cx| {
+                    if window.is_window_active() {
+                        cx.set_global(app::TuskHandle(active_view.clone()));
+                    }
+                })
+            });
+            view.update(cx, |app, _| app._window_activation = Some(activation));
             // The MCP bridge host starts with the app — not the AI panel —
             // so `tusk mcp` finds a running Tusk, welcome screen included.
             view.update(cx, |app, cx| app.start_mcp_host(window, cx));

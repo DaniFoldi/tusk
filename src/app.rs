@@ -18,8 +18,8 @@ use gpui_kit::*;
 
 use crate::actions::*;
 use crate::conn::ConnectionForm;
-use crate::db::{self, ObjectTree, SavedConnection, Stmt};
-use crate::filter::{FilterBar, FilterRow};
+use crate::db::{self, KeyPrefixNode, ObjectTree, SavedConnection, Stmt, WhereClause};
+use crate::filter::{FilterBar, FilterOp, FilterRow};
 use crate::grid::{self, GridDelegate};
 use crate::icons::DbIcon;
 use crate::palette::{PaletteMode, PaletteOverlay};
@@ -115,6 +115,14 @@ pub enum SidebarPanel {
     Tables,
     Views,
     Functions,
+}
+
+fn key_prefix_matches(node: &KeyPrefixNode, query: &str) -> bool {
+    node.path.to_lowercase().contains(query)
+        || node
+            .children
+            .iter()
+            .any(|child| key_prefix_matches(child, query))
 }
 
 impl SidebarPanel {
@@ -253,6 +261,9 @@ pub struct TuskApp {
     schemas: Vec<String>,
     current_schema: String,
     objects: ObjectTree,
+    /// Redis/Valkey key names organized into colon-prefix nodes.
+    key_prefixes: Vec<KeyPrefixNode>,
+    expanded_key_prefixes: std::collections::HashSet<String>,
     /// Bytes per table (sidebar's muted size column), for the current
     /// schema and engines with a catalog answer. Missing name = no size.
     table_sizes: std::collections::HashMap<String, u64>,
@@ -345,6 +356,9 @@ pub struct TuskApp {
     /// Tab activation history for the ← → buttons.
     nav_back: Vec<usize>,
     nav_fwd: Vec<usize>,
+    /// Keeps the activation observer alive; the active window owns the
+    /// process-wide routing handle used by legacy UI callbacks.
+    pub(crate) _window_activation: Option<Subscription>,
 }
 
 impl TuskApp {
@@ -384,6 +398,8 @@ impl TuskApp {
             schemas: Vec::new(),
             current_schema: "public".to_string(),
             objects: ObjectTree::default(),
+            key_prefixes: Vec::new(),
+            expanded_key_prefixes: Default::default(),
             table_sizes: Default::default(),
             database_sizes: Default::default(),
             objects_loading: false,
@@ -440,6 +456,7 @@ impl TuskApp {
             active_tab: None,
             nav_back: Vec::new(),
             nav_fwd: Vec::new(),
+            _window_activation: None,
         }
     }
 
@@ -489,6 +506,15 @@ impl TuskApp {
             self.pool.as_ref().map(|p| p.engine()),
             Some(crate::engine::Engine::Redis | crate::engine::Engine::Valkey)
         );
+        let database_label = |name: &str| {
+            if keys_format {
+                name.strip_prefix("db")
+                    .map(|index| format!("Logical DB {index}"))
+                    .unwrap_or_else(|| name.to_string())
+            } else {
+                name.to_string()
+            }
+        };
         let size_by_name: std::collections::HashMap<String, String> = self
             .database_sizes
             .iter()
@@ -523,7 +549,7 @@ impl TuskApp {
             if current_db.is_empty() {
                 "Select database".to_string()
             } else {
-                current_db.clone()
+                database_label(&current_db)
             },
         )
         .dropdown_menu(move |menu, _, _| {
@@ -540,16 +566,21 @@ impl TuskApp {
             let list: &Vec<String> = if long { &recent } else { &dbs };
             for name in list {
                 let go = name.clone();
+                let label = if keys_format {
+                    name.strip_prefix("db")
+                        .map(|index| format!("Logical DB {index}"))
+                        .unwrap_or_else(|| name.clone())
+                } else {
+                    name.clone()
+                };
                 menu = menu.item(
-                    menu_item_with_size(
-                        name.clone(),
-                        db_size.get(name).cloned(),
-                        *name == current_db,
-                    )
-                    .on_click(move |_, window, cx| {
-                        let view = cx.global::<TuskHandle>().0.clone();
-                        view.update(cx, |this, cx| this.switch_database(go.clone(), window, cx));
-                    }),
+                    menu_item_with_size(label, db_size.get(name).cloned(), *name == current_db)
+                        .on_click(move |_, window, cx| {
+                            let view = cx.global::<TuskHandle>().0.clone();
+                            view.update(cx, |this, cx| {
+                                this.switch_database(go.clone(), window, cx)
+                            });
+                        }),
                 );
             }
             menu
@@ -580,7 +611,9 @@ impl TuskApp {
             menu
         });
 
-        // Connection pill (right).
+        // Connection selector: connection → database is the title-bar
+        // hierarchy. Keep the current endpoint available in the selector,
+        // with connection management beside the saved profiles.
         let endpoint = self
             .active_conn
             .as_ref()
@@ -591,13 +624,14 @@ impl TuskApp {
             .unwrap_or_default();
         let saved = self.form.saved.clone();
         let active = self.active_name.clone();
+        let folders = self.folders();
         // the connection's status color tints its toolbar pill.
         let status: gpui::Hsla = self
             .active_conn
             .as_ref()
             .and_then(|(c, _)| c.status_rgb())
             .map_or(muted.opacity(0.6), |c| rgb(c).into());
-        let pill = Button::new("title-conn")
+        let connection_menu = Button::new("title-conn")
             .ghost()
             .small()
             .bg(status.opacity(0.18))
@@ -625,18 +659,63 @@ impl TuskApp {
             .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
                 let mut menu = menu;
                 for (ix, conn) in saved.iter().enumerate() {
+                    let name = conn.name.clone();
+                    let checked = conn.name == active;
+                    let menu_folders = folders.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(conn.name.clone())
-                            .checked(conn.name == active)
-                            .on_click(move |_, window, cx| {
-                                let view = cx.global::<TuskHandle>().0.clone();
-                                view.update(cx, |this, cx| {
-                                    this.switch_connection_guarded(ix, window, cx)
-                                });
-                            }),
+                        PopupMenuItem::element(move |_, cx| {
+                            let muted = cx.theme().muted_foreground;
+                            let context_folders = menu_folders.clone();
+                            let button_folders = menu_folders.clone();
+                            let actions = Button::new(format!("connection-actions-{ix}"))
+                                .ghost()
+                                .small()
+                                .child(div().text_color(muted.opacity(0.75)).child("···"))
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .dropdown_menu_with_anchor(
+                                    gpui_kit::Anchor::TopRight,
+                                    move |menu, window, cx| {
+                                        Self::connection_menu(
+                                            ix,
+                                            button_folders.clone(),
+                                            menu,
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                );
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                                .child(actions)
+                                .context_menu(move |menu, window, cx| {
+                                    Self::connection_menu(
+                                        ix,
+                                        context_folders.clone(),
+                                        menu,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                        })
+                        .checked(checked)
+                        .on_click(move |_, window, cx| {
+                            let view = cx.global::<TuskHandle>().0.clone();
+                            view.update(cx, |this, cx| {
+                                this.switch_connection_guarded(ix, window, cx)
+                            });
+                        }),
                     );
                 }
                 menu.separator()
+                    .item(
+                        PopupMenuItem::new("Manage Connections…").on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(OpenConnections), cx);
+                        }),
+                    )
+                    .separator()
                     .item(
                         PopupMenuItem::new("New Connection…").on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(NewConnection), cx);
@@ -672,6 +751,7 @@ impl TuskApp {
                     .flex()
                     .items_center()
                     .gap_0p5()
+                    .child(connection_menu)
                     .when(!single_crumb, |d| d.child(db_menu))
                     .when(show_schema, |d| {
                         d.when(!single_crumb, |d| {
@@ -686,8 +766,7 @@ impl TuskApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .children(crate::updater::ready(cx).map(|v| Self::render_update_button(v, cx)))
-                    .child(pill),
+                    .children(crate::updater::ready(cx).map(|v| Self::render_update_button(v, cx))),
             )
     }
 
@@ -1079,9 +1158,14 @@ impl TuskApp {
         }
         self.objects_loading = true;
         self.table_sizes.clear();
+        self.key_prefixes.clear();
+        self.expanded_key_prefixes.clear();
         cx.notify();
         cx.spawn(async move |weak, cx: &mut AsyncApp| {
             let result = db::fetch_objects(&pool, &schema).await;
+            let key_prefixes = db::fetch_key_prefixes(&pool, &schema)
+                .await
+                .unwrap_or_default();
             // Sizes are garnish: an engine without them (or a failure)
             // just leaves the column empty.
             let sizes = db::fetch_table_sizes(&pool, &schema)
@@ -1093,6 +1177,12 @@ impl TuskApp {
                     Ok(tree) => {
                         let counts = tree.tables.len() + tree.views.len() + tree.matviews.len();
                         this.objects = tree;
+                        this.expanded_key_prefixes = key_prefixes
+                            .iter()
+                            .filter(|node| !node.children.is_empty())
+                            .map(|node| node.path.clone())
+                            .collect();
+                        this.key_prefixes = key_prefixes;
                         this.table_sizes = sizes.into_iter().collect();
                         this.reload_obj_groups();
                         this.refresh_quick_open_tables();
@@ -1176,12 +1266,28 @@ impl TuskApp {
 
     /// Open a table grid tab (or activate it if already open).
     pub fn open_grid_tab(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_grid_tab_filtered(table, None, window, cx);
+    }
+
+    fn open_grid_tab_filtered(
+        &mut self,
+        table: TableRef,
+        filter: Option<WhereClause>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.screen != AppScreen::Workspace || self.pool.is_none() {
             return;
         }
         if let Some(ix) = self.tabs.iter().position(|t| {
             matches!(t, WorkspaceTab::Grid(g) if g.table.schema == table.schema && g.table.name == table.name)
         }) {
+            if let Some(WorkspaceTab::Grid(g)) = self.tabs.get_mut(ix) {
+                g.filters.applied = filter.clone();
+                let state = g.state.clone();
+                state.update(cx, |state, _| state.delegate_mut().filter = filter.clone());
+                grid::reload(&state, cx);
+            }
             self.activate_tab(ix, cx);
             self.pending_table = Some(table);
             return;
@@ -1190,6 +1296,7 @@ impl TuskApp {
         let editable = table.kind == TableKind::Table && pool.caps().edit_rows;
         let mut delegate =
             GridDelegate::new(pool, table.schema.clone(), table.name.clone(), editable);
+        delegate.filter = filter.clone();
         delegate.width_key = Some(format!(
             "{}/{}/{}.{}",
             self.active_name,
@@ -1214,12 +1321,16 @@ impl TuskApp {
                 _ => {}
             },
         );
+        let filters = FilterBar {
+            applied: filter,
+            ..Default::default()
+        };
         self.tabs.push(WorkspaceTab::Grid(DataTab {
             table: table.clone(),
             state: state.clone(),
             view: TabView::Data,
             structure: None,
-            filters: FilterBar::default(),
+            filters,
             subs: vec![sub],
             draft: None,
             rename: None,
@@ -1236,6 +1347,42 @@ impl TuskApp {
         cx.notify();
         // Initial metadata + count + first window off the UI thread.
         grid::reload(&state, cx);
+    }
+
+    fn open_key_prefix(
+        &mut self,
+        prefix: String,
+        exact: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let filter = WhereClause {
+            sql: String::new(),
+            params: Vec::new(),
+            terms: vec![crate::db::FilterTerm {
+                column: "key".to_string(),
+                op: if exact {
+                    FilterOp::Eq
+                } else {
+                    FilterOp::HasPrefix
+                },
+                value: if exact || prefix.is_empty() || prefix.ends_with(':') {
+                    prefix
+                } else {
+                    format!("{prefix}:")
+                },
+            }],
+        };
+        self.open_grid_tab_filtered(
+            TableRef {
+                schema: self.current_schema.clone(),
+                name: crate::drivers::redis::TABLE.to_string(),
+                kind: TableKind::Table,
+            },
+            Some(filter),
+            window,
+            cx,
+        );
     }
 
     /// Run `f` on the active tab's data grid (Data view only).
@@ -1806,22 +1953,34 @@ impl TuskApp {
         if shown.len() > MAX_SHOWN {
             detail.push_str(&format!("\n… and {} more", shown.len() - MAX_SHOWN));
         }
-        let answer = crate::dialog_keys::confirm(
-            window,
-            level,
-            title,
-            Some(&format!("{detail}\n\n(Safe mode — Settings ▸ Safe Mode)")),
-            "Run",
-            cx,
-        );
-        cx.spawn(async move |weak, cx: &mut AsyncApp| {
-            if answer.await {
-                let _ = weak.update(cx, |this: &mut TuskApp, cx| {
-                    this.run_sql_in_tab(ix, scope, cx)
-                });
-            }
-        })
-        .detach();
+        if level == PromptLevel::Warning {
+            let answer = crate::dialog_keys::confirm_scrollable(title, &detail, "Run", cx);
+            cx.spawn(async move |weak, cx: &mut AsyncApp| {
+                if answer.await {
+                    let _ = weak.update(cx, |this: &mut TuskApp, cx| {
+                        this.run_sql_in_tab(ix, scope, cx)
+                    });
+                }
+            })
+            .detach();
+        } else {
+            let answer = crate::dialog_keys::confirm(
+                window,
+                level,
+                title,
+                Some(&format!("{detail}\n\n(Safe mode — Settings ▸ Safe Mode)")),
+                "Run",
+                cx,
+            );
+            cx.spawn(async move |weak, cx: &mut AsyncApp| {
+                if answer.await {
+                    let _ = weak.update(cx, |this: &mut TuskApp, cx| {
+                        this.run_sql_in_tab(ix, scope, cx)
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     /// SQL result footer "Export…": the rows on screen, any format.
@@ -3202,7 +3361,9 @@ impl TuskApp {
                 )
                 .into_any_element(),
             None => div()
-                .when(size.is_some(), |this| this.flex_1().min_w_0())
+                .flex_1()
+                .min_w_0()
+                .truncate()
                 .text_size(px(crate::settings::ui_text()))
                 .font_family(crate::settings::ui_font())
                 .text_color(if selected || dropping || renamed.is_some() {
@@ -3267,6 +3428,122 @@ impl TuskApp {
             .into_any_element()
     }
 
+    fn render_key_prefix_nodes(
+        &self,
+        nodes: &[KeyPrefixNode],
+        depth: usize,
+        query: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let muted = cx.theme().muted_foreground;
+        let mut rendered = Vec::new();
+        for node in nodes {
+            if !query.is_empty() && !key_prefix_matches(node, query) {
+                continue;
+            }
+            let has_children = !node.children.is_empty();
+            let expanded = self.expanded_key_prefixes.contains(&node.path) || !query.is_empty();
+            let path_for_open = node.path.clone();
+            let exact = !has_children;
+            let mut row = div()
+                .id(format!("key-prefix-row-{}", node.path))
+                .flex()
+                .items_center()
+                .gap_1()
+                .pl(px(4. + depth as f32 * 13.))
+                .pr_2()
+                .h(px(crate::settings::row_h()))
+                .rounded(crate::theme::RADIUS_SM)
+                .hover(|this| this.bg(muted.opacity(0.10)));
+            if has_children {
+                let path_for_toggle = node.path.clone();
+                row = row.child(
+                    div()
+                        .id(format!("key-prefix-toggle-{}", node.path))
+                        .w(px(16.))
+                        .h(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(muted)
+                        .child(
+                            Icon::new(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(px(11.)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.expanded_key_prefixes.remove(&path_for_toggle) {
+                                this.expanded_key_prefixes.insert(path_for_toggle.clone());
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                );
+            } else {
+                row = row.child(div().w(px(16.)).flex_shrink_0());
+            }
+            let label = if node.is_key && has_children {
+                format!("{} (prefix)", node.name)
+            } else {
+                node.name.clone()
+            };
+            row = row
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(crate::settings::ui_text()))
+                        .font_family(crate::settings::ui_font())
+                        .text_color(cx.theme().foreground)
+                        .truncate()
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(crate::settings::ui_text() - 1.))
+                        .text_color(muted)
+                        .child(fmt_keys(node.key_count as u64)),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_key_prefix(path_for_open.clone(), exact, window, cx);
+                }));
+            rendered.push(row.into_any_element());
+
+            if node.is_key && has_children {
+                let exact_path = node.path.clone();
+                let exact_row = div()
+                    .id(format!("key-prefix-exact-{}", node.path))
+                    .flex()
+                    .items_center()
+                    .pl(px(20. + depth as f32 * 13.))
+                    .pr_2()
+                    .h(px(crate::settings::row_h()))
+                    .rounded(crate::theme::RADIUS_SM)
+                    .hover(|this| this.bg(muted.opacity(0.10)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(crate::settings::ui_text()))
+                            .font_family(crate::settings::ui_font())
+                            .text_color(cx.theme().foreground)
+                            .truncate()
+                            .child(format!("{} (key)", node.name)),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_key_prefix(exact_path.clone(), true, window, cx);
+                    }));
+                rendered.push(exact_row.into_any_element());
+            }
+            if has_children && expanded {
+                rendered.extend(self.render_key_prefix_nodes(&node.children, depth + 1, query, cx));
+            }
+        }
+        rendered
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let background = cx.theme().background;
@@ -3274,6 +3551,12 @@ impl TuskApp {
         let filter_lower = filter_text.to_lowercase();
 
         // The active panel's objects (views panel also lists matviews).
+        let keyspace = self.pool.as_ref().is_some_and(|p| {
+            matches!(
+                p.engine(),
+                crate::engine::Engine::Redis | crate::engine::Engine::Valkey
+            )
+        }) && self.sidebar_panel == SidebarPanel::Tables;
         let mut items: Vec<(TableKind, &String)> = Vec::new();
         match self.sidebar_panel {
             SidebarPanel::Tables => {
@@ -3301,64 +3584,89 @@ impl TuskApp {
             .collect();
 
         let mut list = div().flex().flex_col().gap_0();
-        let empty_msg = if self.objects_loading {
-            Some("Loading objects…".to_string())
-        } else if matching.is_empty() {
-            Some(format!(
-                "No {} in this schema.",
-                self.sidebar_panel.title().to_lowercase()
-            ))
-        } else {
-            None
-        };
-        if let Some(msg) = empty_msg {
-            list = list.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_caption()
-                    .text_color(muted)
-                    .child(msg),
-            );
-        }
-        // sidebar folders first, then everything ungrouped. Members are
-        // `kind:name` keys: look them up in one index of the visible objects
-        // (no per-object formatting / scans for every group each frame).
-        let index: std::collections::HashMap<(&str, &str), usize> = matching
-            .iter()
-            .enumerate()
-            .map(|(i, (k, n))| ((k.label(), n.as_str()), i))
-            .collect();
-        let mut grouped = vec![false; matching.len()];
-        for g in &self.obj_groups {
-            let mut hits: Vec<usize> = g
-                .members
-                .iter()
-                .filter_map(|m| m.split_once(':'))
-                .filter_map(|(k, n)| index.get(&(k, n)).copied())
-                .collect();
-            hits.sort_unstable();
-            for &i in &hits {
-                grouped[i] = true;
-            }
-            let members: Vec<&(TableKind, &String)> = hits.iter().map(|&i| &matching[i]).collect();
-            if members.is_empty() && !filter_lower.is_empty() {
-                continue;
-            }
-            list = list.child(self.obj_group_header(g, members.len(), cx));
-            if !self.obj_groups_collapsed.contains(&g.name) || !filter_lower.is_empty() {
-                for (kind, name) in members {
-                    list = list.child(div().pl(px(14.)).child(self.object_row(
-                        kind.clone(),
-                        name,
-                        cx,
-                    )));
+        if keyspace {
+            if self.objects_loading {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_caption()
+                        .text_color(muted)
+                        .child("Scanning keyspace…"),
+                );
+            } else if self.key_prefixes.is_empty() {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_caption()
+                        .text_color(muted)
+                        .child("No keys in this logical database."),
+                );
+            } else {
+                for row in self.render_key_prefix_nodes(&self.key_prefixes, 0, &filter_lower, cx) {
+                    list = list.child(row);
                 }
             }
-        }
-        for (i, (kind, name)) in matching.iter().enumerate() {
-            if !grouped[i] {
-                list = list.child(self.object_row(kind.clone(), name, cx));
+        } else {
+            let empty_msg = if self.objects_loading {
+                Some("Loading objects…".to_string())
+            } else if matching.is_empty() {
+                Some(format!(
+                    "No {} in this schema.",
+                    self.sidebar_panel.title().to_lowercase()
+                ))
+            } else {
+                None
+            };
+            if let Some(msg) = empty_msg {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_caption()
+                        .text_color(muted)
+                        .child(msg),
+                );
+            }
+            // sidebar folders first, then everything ungrouped.
+            let index: std::collections::HashMap<(&str, &str), usize> = matching
+                .iter()
+                .enumerate()
+                .map(|(i, (k, n))| ((k.label(), n.as_str()), i))
+                .collect();
+            let mut grouped = vec![false; matching.len()];
+            for g in &self.obj_groups {
+                let mut hits: Vec<usize> = g
+                    .members
+                    .iter()
+                    .filter_map(|m| m.split_once(':'))
+                    .filter_map(|(k, n)| index.get(&(k, n)).copied())
+                    .collect();
+                hits.sort_unstable();
+                for &i in &hits {
+                    grouped[i] = true;
+                }
+                let members: Vec<&(TableKind, &String)> =
+                    hits.iter().map(|&i| &matching[i]).collect();
+                if members.is_empty() && !filter_lower.is_empty() {
+                    continue;
+                }
+                list = list.child(self.obj_group_header(g, members.len(), cx));
+                if !self.obj_groups_collapsed.contains(&g.name) || !filter_lower.is_empty() {
+                    for (kind, name) in members {
+                        list = list.child(div().pl(px(14.)).child(self.object_row(
+                            kind.clone(),
+                            name,
+                            cx,
+                        )));
+                    }
+                }
+            }
+            for (i, (kind, name)) in matching.iter().enumerate() {
+                if !grouped[i] {
+                    list = list.child(self.object_row(kind.clone(), name, cx));
+                }
             }
         }
         // Tables being designed: a green pending row until ⌘S creates them.
@@ -3399,6 +3707,16 @@ impl TuskApp {
         // while the sidebar is focused) turns the row into a compact filter
         // box, Esc clears and folds it back. No permanent input on top.
         let show_filter = self.filter_open || !filter_text.is_empty();
+        let sidebar_count = if keyspace {
+            self.key_prefixes.iter().map(|node| node.key_count).sum()
+        } else {
+            matching.len()
+        };
+        let sidebar_title = if keyspace {
+            "KEYSPACE".to_string()
+        } else {
+            self.sidebar_panel.title().to_uppercase()
+        };
         let header =
             if show_filter {
                 div()
@@ -3447,13 +3765,9 @@ impl TuskApp {
                             .text_caption()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(muted)
-                            .child(format!(
-                                "{} ({})",
-                                self.sidebar_panel.title().to_uppercase(),
-                                matching.len()
-                            )),
+                            .child(format!("{sidebar_title} ({sidebar_count})")),
                     )
-                    .child(self.sidebar_new_button(cx))
+                    .when(!keyspace, |d| d.child(self.sidebar_new_button(cx)))
                     .child(
                         div()
                             .id("sidebar-filter-open")
@@ -3903,6 +4217,50 @@ impl TuskApp {
                     .into_any_element()
             }
             Some((_, WorkspaceTab::Sql(s))) => self.render_sql_tab(s, cx).into_any_element(),
+            None if self.tabs.is_empty() => {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_family(crate::settings::ui_font())
+                                    .text_color(muted)
+                                    .child("No tabs open"),
+                            )
+                            .child(
+                                Button::new("empty-new-sql-query")
+                                    .primary()
+                                    .small()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(Icon::new(IconName::Plus).size(px(13.)))
+                                            .child("New SQL Query"),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_sql_tab(window, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_caption()
+                                    .text_color(muted)
+                                    .child(crate::kbd::rich_colored("Or press [cmd-t].", muted)),
+                            ),
+                    )
+                    .into_any_element()
+            }
             None => div()
                 .flex_1()
                 .flex()

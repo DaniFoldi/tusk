@@ -40,6 +40,7 @@ fn window_command(cx: &mut App, _selector: &'static str, f: fn(&Window)) {
 pub fn install(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &NewWindow, cx| crate::open_main_window(cx, false));
     cx.on_action(|_: &OpenSettings, cx| crate::settings::SettingsWindow::open(cx));
     cx.on_action(|_: &ShowAbout, cx| crate::about::AboutWindow::open(cx));
     cx.on_action(|_: &ShowReleaseNotes, cx| crate::whats_new::open_release_notes(cx));
@@ -93,6 +94,7 @@ pub fn refresh(cx: &mut App) {
             MenuItem::action("Quit Tusk", Quit),
         ])),
         Menu::new("File").items([
+            MenuItem::action("New Window", NewWindow),
             MenuItem::action("New Connection…", NewConnection),
             MenuItem::action("Open Connection…", OpenConnections),
             MenuItem::separator(),
