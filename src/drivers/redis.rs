@@ -1,9 +1,9 @@
-//! Redis / Valkey: each database index is a schema (`db0` …), with one
-//! `keys` table (key, type, ttl, value). Keys are collected with SCAN,
-//! sorted and paged; the editor runs Redis commands (`GET k`, `HGETALL h`,
-//! …).
+//! Redis / Valkey: each logical database index is a schema (`db0` …), with
+//! one `keys` table (key, type, ttl, value). The sidebar groups SCAN results
+//! by colon-separated prefixes; the editor runs Redis commands (`GET k`,
+//! `HGETALL h`, …).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use redis::aio::ConnectionManager;
@@ -12,7 +12,8 @@ use tokio::sync::Mutex;
 
 use super::{Db, Driver, Fut, GridOp, WindowReq};
 use crate::db::{
-    self, DbResult, FilterTerm, GridColumnMeta, ObjectTree, SavedConnection, Stmt, WhereClause,
+    self, DbResult, FilterTerm, GridColumnMeta, KeyPrefixNode, ObjectTree, SavedConnection, Stmt,
+    WhereClause,
 };
 use crate::engine::Engine;
 use crate::filter::FilterOp;
@@ -318,6 +319,56 @@ impl Redis {
     }
 }
 
+#[derive(Default)]
+struct PrefixBuilder {
+    key_count: usize,
+    is_key: bool,
+    children: BTreeMap<String, PrefixBuilder>,
+}
+
+fn build_key_prefix_tree(keys: &[String]) -> Vec<KeyPrefixNode> {
+    let mut roots = BTreeMap::<String, PrefixBuilder>::new();
+    fn insert(level: &mut BTreeMap<String, PrefixBuilder>, parts: &[&str]) {
+        let Some((head, tail)) = parts.split_first() else {
+            return;
+        };
+        let node = level.entry((*head).to_string()).or_default();
+        node.key_count += 1;
+        if tail.is_empty() {
+            node.is_key = true;
+        } else {
+            insert(&mut node.children, tail);
+        }
+    }
+    for key in keys {
+        insert(&mut roots, &key.split(':').collect::<Vec<_>>());
+    }
+
+    fn finish(name: String, parent_path: &str, node: PrefixBuilder) -> KeyPrefixNode {
+        let path = if parent_path.is_empty() {
+            name.clone()
+        } else {
+            format!("{parent_path}:{name}")
+        };
+        KeyPrefixNode {
+            name,
+            path: path.clone(),
+            key_count: node.key_count,
+            is_key: node.is_key,
+            children: node
+                .children
+                .into_iter()
+                .map(|(name, child)| finish(name, &path, child))
+                .collect(),
+        }
+    }
+
+    roots
+        .into_iter()
+        .map(|(name, node)| finish(name, "", node))
+        .collect()
+}
+
 fn columns() -> Vec<GridColumnMeta> {
     let col = |name: &str, ty: &str, pk: bool| GridColumnMeta {
         name: name.into(),
@@ -432,6 +483,13 @@ impl Driver for Redis {
                 tables: vec![TABLE.into()],
                 ..Default::default()
             })
+        })
+    }
+    fn key_prefixes(&self, schema: String) -> Fut<Vec<KeyPrefixNode>> {
+        let this = self.clone_handle();
+        Box::pin(async move {
+            let keys = this.keys(db_index(&schema), &None).await?;
+            Ok(build_key_prefix_tree(&keys))
         })
     }
     fn columns(&self, _schema: String, _table: String) -> Fut<Vec<GridColumnMeta>> {
@@ -697,6 +755,26 @@ impl Redis {
 mod tests {
     use crate::drivers::live;
     use crate::engine::Engine;
+
+    #[test]
+    fn key_prefix_tree_groups_colon_segments_and_counts_keys() {
+        let keys = [
+            "charger:1:status".to_string(),
+            "charger:1:power".to_string(),
+            "charger:2:status".to_string(),
+            "session".to_string(),
+        ];
+        let tree = super::build_key_prefix_tree(&keys);
+        assert_eq!(tree.len(), 2);
+        let charger = &tree[0];
+        assert_eq!(charger.name, "charger");
+        assert_eq!(charger.key_count, 3);
+        assert_eq!(charger.children[0].path, "charger:1");
+        assert_eq!(charger.children[0].key_count, 2);
+        assert_eq!(charger.children[0].children.len(), 2);
+        assert!(tree[1].is_key);
+        assert_eq!(tree[1].name, "session");
+    }
 
     #[test]
     fn client_list_rows() {

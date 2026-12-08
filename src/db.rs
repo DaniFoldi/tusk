@@ -1506,6 +1506,19 @@ pub struct ObjectTree {
     pub functions: Vec<String>,
 }
 
+/// One node in the Redis / Valkey colon-separated key-prefix tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyPrefixNode {
+    pub name: String,
+    /// Full colon-separated path to this node.
+    pub path: String,
+    /// Number of keys at this node or below it.
+    pub key_count: usize,
+    /// A key may itself also be a prefix for other keys.
+    pub is_key: bool,
+    pub children: Vec<KeyPrefixNode>,
+}
+
 const SQL_DATABASES: &str = "SELECT datname::text FROM pg_database
              WHERE datallowconn AND NOT datistemplate
                AND has_database_privilege(datname, 'CONNECT')
@@ -1879,6 +1892,12 @@ pub async fn fetch_schemas(db: &Db) -> DbResult<Vec<String>> {
 
 pub async fn fetch_objects(db: &Db, schema: &str) -> DbResult<ObjectTree> {
     db.driver().objects(schema.to_string()).await
+}
+
+/// Redis / Valkey keys summarized into a prefix tree; other engines return
+/// an empty tree.
+pub async fn fetch_key_prefixes(db: &Db, schema: &str) -> DbResult<Vec<KeyPrefixNode>> {
+    db.driver().key_prefixes(schema.to_string()).await
 }
 
 /// Bytes on disk per table of a schema (the sidebar's muted size column):

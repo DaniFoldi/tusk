@@ -11,7 +11,9 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use serde_json::Value;
 
-use crate::db::{DbResult, EditSource, GridColumnMeta, IndexDef, ObjectTree, Stmt, WhereClause};
+use crate::db::{
+    DbResult, EditSource, GridColumnMeta, IndexDef, KeyPrefixNode, ObjectTree, Stmt, WhereClause,
+};
 use crate::engine::{Caps, Dialect, Engine};
 use crate::objects::{ObjKind, Script};
 
@@ -72,6 +74,10 @@ pub trait Driver: Send + Sync + 'static {
         Box::pin(async move { Ok(Vec::new()) })
     }
     fn objects(&self, schema: String) -> Fut<ObjectTree>;
+    /// Redis / Valkey prefix tree for the selected logical database.
+    fn key_prefixes(&self, _schema: String) -> Fut<Vec<KeyPrefixNode>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
     /// Bytes on disk per table of a schema, for the sidebar. Only the
     /// engines with a cheap catalog answer implement it; the default is
     /// none.
