@@ -1206,6 +1206,12 @@ fn json_preview(v: &Value) -> String {
     truncate_chars(&String::from_utf8_lossy(&w.0), 120)
 }
 
+/// Arrays are displayed as JSON, even on Postgres where `cell_text` uses
+/// PostgreSQL's `{...}` literal syntax for editing and parameter binding.
+fn array_preview(v: &Value) -> String {
+    truncate_chars(&json_preview(v), 160)
+}
+
 pub(crate) fn render_value(
     value: Option<&Value>,
     pg_type: &str,
@@ -1272,7 +1278,7 @@ pub(crate) fn render_value(
         }
         Value::Array(_) => base
             .text_color(t.colors.foreground)
-            .child(truncate_chars(&cell_text(v), 160))
+            .child(array_preview(v))
             .into_any_element(),
         Value::Object(_) => base
             .text_color(t.colors.muted_foreground)
@@ -1836,6 +1842,15 @@ mod live_save_tests {
 
 #[cfg(test)]
 mod display_tests {
+    #[test]
+    fn array_preview_uses_json_not_postgres_array_literal_syntax() {
+        let value = serde_json::json!([{"value": false, "probability": 1}]);
+        assert_eq!(
+            super::array_preview(&value),
+            r#"[{"value":false,"probability":1}]"#
+        );
+    }
+
     #[test]
     fn timestamps_display_psql_style() {
         use super::pretty_timestamp as p;
