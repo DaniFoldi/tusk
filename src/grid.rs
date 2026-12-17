@@ -35,6 +35,7 @@ pub const PAGE_LIMIT: i64 = 1000;
 pub struct GridColumn {
     pub name: String,
     pub pg_type: String,
+    pub sql_type: String,
     pub right_align: bool,
     pub width: Pixels,
 }
@@ -69,6 +70,7 @@ impl GridColumn {
         Self {
             name: m.name.clone(),
             pg_type: t.to_string(),
+            sql_type: m.sql_type.clone(),
             right_align: numeric,
             width,
         }
@@ -1212,9 +1214,153 @@ fn array_preview(v: &Value) -> String {
     truncate_chars(&json_preview(v), 160)
 }
 
+/// Some Postgres-wire drivers return array columns as their raw text literal
+/// instead of decoding them into `Value::Array`. Normalize JSON-valued arrays
+/// such as `{{"value":false},{"value":true}}` for display as JSON.
+fn is_pg_array_type(pg_type: &str, sql_type: &str) -> bool {
+    sql_type.trim().eq_ignore_ascii_case("array")
+        || sql_type.trim().ends_with("[]")
+        || pg_type.starts_with('_')
+        || pg_type == "array"
+}
+
+fn pg_array_string_preview(s: &str, pg_type: &str, sql_type: &str) -> Option<String> {
+    if !is_pg_array_type(pg_type, sql_type) {
+        return None;
+    }
+    let text = s.trim();
+    let text = if text.starts_with('[') {
+        text.split_once('=')?.1
+    } else {
+        text
+    };
+    let inner = text.strip_prefix('{')?.strip_suffix('}')?.trim();
+    let json_like_array = pg_type == "json"
+        || pg_type == "jsonb"
+        || pg_type.starts_with("_json")
+        || sql_type.trim().eq_ignore_ascii_case("array");
+    // Some compatible servers expose arrays of JSON objects without the
+    // quoting used by PostgreSQL's standard array text format.
+    if json_like_array
+        && inner.starts_with('{')
+        && let Ok(value) = serde_json::from_str::<Value>(&format!("[{inner}]"))
+    {
+        return Some(array_preview(&value));
+    }
+    let mut chars = text.chars().peekable();
+    let value = parse_pg_array(&mut chars, pg_type, sql_type)?;
+    chars.next().is_none().then(|| array_preview(&value))
+}
+
+fn parse_pg_array(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    pg_type: &str,
+    sql_type: &str,
+) -> Option<Value> {
+    if chars.next()? != '{' {
+        return None;
+    }
+    let mut values = Vec::new();
+    loop {
+        match chars.peek()? {
+            '}' => {
+                chars.next();
+                return Some(Value::Array(values));
+            }
+            '{' => values.push(parse_pg_array(chars, pg_type, sql_type)?),
+            _ => values.push(parse_pg_array_element(chars, pg_type, sql_type)?),
+        }
+        match chars.next()? {
+            ',' => {}
+            '}' => return Some(Value::Array(values)),
+            _ => return None,
+        }
+    }
+}
+
+fn parse_pg_array_element(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    pg_type: &str,
+    sql_type: &str,
+) -> Option<Value> {
+    let quoted = chars.peek() == Some(&'"');
+    let mut text = String::new();
+    if quoted {
+        chars.next();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => text.push(chars.next()?),
+                c => text.push(c),
+            }
+        }
+    } else {
+        while let Some(&c) = chars.peek() {
+            if matches!(c, ',' | '}') {
+                break;
+            }
+            chars.next();
+            if c == '\\' {
+                text.push(chars.next()?);
+            } else {
+                text.push(c);
+            }
+        }
+        text = text.trim().to_string();
+    }
+    if !quoted && text == "NULL" {
+        return Some(Value::Null);
+    }
+
+    let sql = sql_type.trim().to_ascii_lowercase();
+    let base = sql.strip_suffix("[]").unwrap_or(&sql);
+    let generic_array = sql_type.trim().eq_ignore_ascii_case("array") || pg_type == "array";
+    let json_elements = pg_type.starts_with("_json")
+        || matches!(base, "json" | "jsonb")
+        || sql.eq_ignore_ascii_case("jsonb[]")
+        || sql.eq_ignore_ascii_case("json[]");
+    let boolean_elements = matches!(base, "bool" | "boolean") || pg_type == "_bool";
+    let numeric_elements = matches!(
+        base,
+        "int2"
+            | "int4"
+            | "int8"
+            | "smallint"
+            | "integer"
+            | "bigint"
+            | "real"
+            | "float4"
+            | "float8"
+            | "double precision"
+            | "numeric"
+            | "decimal"
+    );
+    if (json_elements || !quoted && (generic_array || boolean_elements || numeric_elements))
+        && let Ok(value) = serde_json::from_str(&text)
+    {
+        return Some(value);
+    }
+    if quoted
+        && generic_array
+        && let Ok(value) = serde_json::from_str::<Value>(&text)
+        && (value.is_object() || value.is_array())
+    {
+        return Some(value);
+    }
+    if !quoted && boolean_elements {
+        return match text.as_str() {
+            "t" | "true" => Some(Value::Bool(true)),
+            "f" | "false" => Some(Value::Bool(false)),
+            _ => Some(Value::String(text)),
+        };
+    }
+    Some(Value::String(text))
+}
+
 pub(crate) fn render_value(
     value: Option<&Value>,
     pg_type: &str,
+    sql_type: &str,
     right_align: bool,
     cx: &App,
 ) -> AnyElement {
@@ -1253,7 +1399,10 @@ pub(crate) fn render_value(
             .child(n.to_string())
             .into_any_element(),
         Value::String(s) => {
-            let display = if pg_type == "json" || pg_type == "jsonb" {
+            let display = if is_pg_array_type(pg_type, sql_type) {
+                pg_array_string_preview(s, pg_type, sql_type)
+                    .unwrap_or_else(|| truncate_chars(s, 200))
+            } else if pg_type == "json" || pg_type == "jsonb" {
                 truncate_chars(s, 120)
             } else if pg_type == "bytea" {
                 let hex = s.strip_prefix("\\x").unwrap_or(s);
@@ -1510,6 +1659,7 @@ impl TableDelegate for GridDelegate {
                     this.child(render_value(
                         value.as_deref(),
                         &col.pg_type,
+                        &col.sql_type,
                         col.right_align,
                         cx,
                     ))
@@ -1842,6 +1992,68 @@ mod live_save_tests {
 
 #[cfg(test)]
 mod display_tests {
+    #[test]
+    fn postgres_array_string_displays_multiple_json_elements_as_an_array() {
+        let value = r#"{{"value":false,"probability":1},{"value":true,"probability":1}}"#;
+        assert_eq!(
+            super::pg_array_string_preview(value, "json", "ARRAY").as_deref(),
+            Some(r#"[{"value":false,"probability":1},{"value":true,"probability":1}]"#)
+        );
+    }
+
+    #[test]
+    fn postgres_array_with_quoted_json_elements_displays_as_objects() {
+        let value = r#"{"{\"value\":false}","{\"value\":true}"}"#;
+        assert_eq!(
+            super::pg_array_string_preview(value, "_jsonb", "jsonb[]").as_deref(),
+            Some(r#"[{"value":false},{"value":true}]"#)
+        );
+    }
+
+    #[test]
+    fn postgres_numeric_array_string_displays_as_json_numbers() {
+        assert_eq!(
+            super::pg_array_string_preview("{1,2,3}", "_int4", "integer[]").as_deref(),
+            Some("[1,2,3]")
+        );
+    }
+
+    #[test]
+    fn postgres_text_array_preserves_quotes_commas_and_nulls() {
+        let value = r#"{"comma, value","quote\"x","NULL",NULL}"#;
+        assert_eq!(
+            super::pg_array_string_preview(value, "_text", "text[]").as_deref(),
+            Some(r#"["comma, value","quote\"x","NULL",null]"#)
+        );
+    }
+
+    #[test]
+    fn postgres_empty_and_multidimensional_arrays_display_as_json() {
+        assert_eq!(
+            super::pg_array_string_preview("{}", "_int4", "integer[]").as_deref(),
+            Some("[]")
+        );
+        assert_eq!(
+            super::pg_array_string_preview("{{one,two},{three,four}}", "_text", "text[][]")
+                .as_deref(),
+            Some(r#"[["one","two"],["three","four"]]"#)
+        );
+        assert_eq!(
+            super::pg_array_string_preview("[0:1]={1,2}", "_int4", "integer[]").as_deref(),
+            Some("[1,2]")
+        );
+    }
+
+    #[test]
+    fn json_object_is_not_treated_as_an_array() {
+        let value = r#"{"value":false}"#;
+        assert!(!super::is_pg_array_type("jsonb", "jsonb"));
+        assert_eq!(
+            super::pg_array_string_preview(value, "jsonb", "jsonb"),
+            None
+        );
+    }
+
     #[test]
     fn array_preview_uses_json_not_postgres_array_literal_syntax() {
         let value = serde_json::json!([{"value": false, "probability": 1}]);

@@ -659,6 +659,11 @@ impl TableDelegate for QueryDelegate {
             .as_ref()
             .and_then(|s| s.columns.get(col_ix)?.as_ref().map(|m| m.pg_type.clone()))
             .unwrap_or_default();
+        let sql_type = self
+            .source
+            .as_ref()
+            .and_then(|s| s.columns.get(col_ix)?.as_ref().map(|m| m.sql_type.clone()))
+            .unwrap_or_default();
         let cell = div()
             .id(("rcell", row_ix * self.columns.len().max(1) + col_ix))
             .size_full()
@@ -668,7 +673,13 @@ impl TableDelegate for QueryDelegate {
             .when(changed, |this| {
                 this.bg(rgb(crate::theme::EDITED).opacity(0.35))
             })
-            .child(grid::render_value(value.as_ref(), &pg_type, right, cx));
+            .child(grid::render_value(
+                value.as_ref(),
+                &pg_type,
+                &sql_type,
+                right,
+                cx,
+            ));
         // Menu on the cell itself: cell-selection mode stops right-click
         // propagation at the cell (see grid.rs). Read-only results get
         // the copy part.
